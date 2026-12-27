@@ -1,6 +1,6 @@
 # Support Agent Protocol — Conformance Verifier (`osap-verify`)
 
-Automated **PASS/FAIL** conformance CLI and reusable GitHub Action for **OSAP v1.0 and v1.1** (Levels 1, 2, and 3) with zero external runtime dependencies.
+Automated **PASS/FAIL** conformance CLI and reusable GitHub Action for **OSAP v1.0, v1.1 and v1.2** (Levels 1, 2, and 3) with zero external runtime dependencies.
 
 ## Quickstart
 
@@ -19,6 +19,13 @@ python osap_verify.py receipt path/to/trust-receipt.json
 
 # Verify an answer of osap_permit_status (v1.1)
 python osap_verify.py permit path/to/permit-status.json
+
+# Verify a usage report of an agent (v1.2)
+python osap_verify.py usage path/to/usage-report.json
+
+# Verify also that a control plane counts a usage record once (v1.2).
+# It signs in as one of your agents, and saves one record of a thousandth of a second for it.
+OSAP_AGENT_TOKEN=... python osap_verify.py control-plane https://casezero.io --tenant <your tenant>
 ```
 
 ## Use as a GitHub Action in Your Agent Repository
@@ -40,3 +47,6 @@ python osap_verify.py permit path/to/permit-status.json
 * `OSAP-015` (`permit` command, v1.1): the answer about a permit is complete, does not contradict itself and carries no credentials.
 * `OSAP-CP-001..003` (`control-plane` command): Live adversarial unauthenticated probes verifying fail-closed `401`/`403` enforcement across `/actions/propose`, `/leases/acquire`, and `/receipts/{ref}`.
 * `OSAP-CP-004..005` (`control-plane` command, v1.1): strangers are refused on both permit addresses. Permits are optional, so `404` passes here.
+* `OSAP-016` (`usage` command, v1.2): a usage report is complete, holds no unknown field and never counts tokens without a model. Unknown fields fail, because they could carry a prompt or an answer.
+* `OSAP-CP-006a` (`control-plane` command, v1.2): strangers are refused on the usage address. Usage reports are optional, so `404` passes here.
+* `OSAP-CP-006b` (`control-plane` command with `--tenant`, v1.2): a usage record that arrives twice counts once. Without a credential this check does not run and is not in the report.
