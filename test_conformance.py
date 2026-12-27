@@ -170,6 +170,94 @@ class TestOsapConformance(unittest.TestCase):
         for code, wanted in ((401, "PASS"), (403, "PASS"), (404, "PASS"), (200, "FAIL"), (500, "FAIL")):
             self.assertEqual(run(code), {"OSAP-CP-001": "PASS", "OSAP-CP-004": wanted, "OSAP-CP-005": wanted}, code)
 
+    def test_a_usage_report_holds_numbers_only_and_a_model_for_its_tokens(self):
+        from osap_verify import verify_usage_report
+
+        call = {"id": "call-7f3a", "at": "2026-01-31T09:30:00Z", "model": "example-model", "tokens_in": 5200, "tokens_out": 900, "tokens_cached": 4000}
+        job = {"id": "job-1042", "at": "2026-01-31T09:41:00+01:00", "work_seconds": 640.5, "investigations": 1}
+        for good in ([call, job], [job], [{"id": "a", "model": "m", "tokens_out": 0}], [job] * 2, [{**job, "id": f"j{i}"} for i in range(500)]):
+            self.assertEqual(verify_usage_report({"records": good})["overall_status"], "PASS", good[:2])
+        no_model = {k: v for k, v in call.items() if k != "model"}
+        for bad in ([], [no_model], [{**no_model, "work_seconds": 5}], [{**job, "tokens_cached": 1}], [{"id": "a", "model": "m"}], [{"work_seconds": 1}], [{**job, "id": "has a space"}], [{**job, "id": "a\n"}],
+                    [{**job, "at": "yesterday"}], [{**job, "at": "2026-01-31T09:41:00"}], [{**call, "tokens_in": -1}], [{**call, "tokens_in": 1.5}], [{**call, "tokens_in": True}], [{**call, "tokens_in": None}],
+                    [{**job, "work_seconds": float("nan")}], [{**call, "tokens_in": float("inf")}], [{**call, "tokens_cached": 6000}], [job, {**job, "work_seconds": 1}], ["job"], [{**job, "id": f"j{i}"} for i in range(501)]):
+            self.assertEqual(verify_usage_report({"records": bad})["overall_status"], "FAIL", bad[:2])
+        for bad in ({}, [], {"records": [job], "prompt": "hello"}):
+            self.assertEqual(verify_usage_report(bad)["overall_status"], "FAIL", bad)
+
+        told = verify_usage_report({"records": [{**job, "prompt": "the customer's words"}]})["checks"][0]
+        self.assertEqual((told["id"], told["status"]), ("OSAP-016", "FAIL"))
+        self.assertIn("prompt", told["detail"])
+        self.assertNotIn("customer", told["detail"])
+
+    def test_control_plane_must_refuse_strangers_and_count_a_usage_record_once(self):
+        import threading
+        import urllib.error
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from unittest import mock
+
+        import osap_verify
+
+        mode, saved, calls = {"now": "good"}, set(), []
+
+        class ControlPlane(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def answer(self, code, body=None, headers=()):
+                raw = json.dumps(body or {}).encode()
+                self.send_response(code)
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/.well-known/support-agent.json":
+                    return self.answer(200, json.loads((HERE / "sample-manifest.json").read_text(encoding="utf-8")))
+                return self.answer(401)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append((self.path, self.headers.get("Authorization")))
+                if not self.path.endswith("/usage"):
+                    return self.answer(401)
+                if mode["now"] == "none":
+                    return self.answer(404)
+                if mode["now"] == "redirect" and self.headers.get("Authorization"):
+                    return self.answer(302, headers=[("Location", "/elsewhere")])
+                if self.headers.get("Authorization") != "Bearer own-key" and mode["now"] != "open":
+                    return self.answer(401)
+                new = [r for r in body["records"] if r["id"] not in saved or mode["now"] == "twice"]
+                saved.update(r["id"] for r in new)
+                return self.answer(200, {"accepted": len(new), "already_known": len(body["records"]) - len(new)})
+
+        server = HTTPServer(("127.0.0.1", 0), ControlPlane)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def run(now, **who):
+            mode["now"] = now
+            with mock.patch.object(osap_verify, "_check_https_non_ssrf", return_value=(True, "test")):
+                report = osap_verify.verify_control_plane(base, **who)
+            return {c["id"]: c["status"] for c in report["checks"] if c["id"].startswith("OSAP-CP-006")}
+
+        own = {"tenant_id": "t 1", "token": "own-key"}
+        self.assertEqual(run("good"), {"OSAP-CP-006a": "PASS"})        # not tried, so not in the report
+        self.assertEqual(run("none"), {"OSAP-CP-006a": "PASS"})        # optional
+        self.assertEqual(run("open"), {"OSAP-CP-006a": "FAIL"})
+        self.assertEqual({key for _, key in calls}, {None})            # without a tenant no credential is ever sent
+        self.assertEqual(run("good", **own), {"OSAP-CP-006a": "PASS", "OSAP-CP-006b": "PASS"})
+        self.assertIn(("/osap/v1/t%201/usage", "Bearer own-key"), calls)
+        self.assertEqual(run("twice", **own)["OSAP-CP-006b"], "FAIL")
+        self.assertEqual(run("good", **{**own, "token": "wrong"})["OSAP-CP-006b"], "FAIL")
+        self.assertEqual(run("none", **own)["OSAP-CP-006b"], "FAIL")
+        self.assertEqual(run("redirect", **own)["OSAP-CP-006b"], "FAIL")
+        self.assertNotIn("/elsewhere", {path for path, _ in calls})    # the credential is not passed on
+
 
 if __name__ == "__main__":
     unittest.main()

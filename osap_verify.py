@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OSAP v1.0 / v1.1 Automated Conformance Verifier CLI (PASS/FAIL only — zero external dependencies).
+"""OSAP v1.0 / v1.1 / v1.2 Automated Conformance Verifier CLI (PASS/FAIL only — zero external dependencies).
 
 Usage:
   python conformance/osap_verify.py manifest examples/sample-manifest.json [--level 2]
@@ -11,6 +11,8 @@ import argparse
 import hashlib
 import ipaddress
 import json
+import math
+import os
 import re
 import sys
 import time
@@ -19,7 +21,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 VALID_PROVIDERS = frozenset({
     "microsoft_foundry",
@@ -201,6 +203,94 @@ def may_change_now(status: Dict[str, Any], now: Optional[float] = None) -> bool:
     return status.get("may_change_now") is True and status.get("state") == "open" and until is not None and (time.time() if now is None else now) < until
 
 
+USAGE_FIELDS = frozenset({"id", "at", "model", "tokens_in", "tokens_out", "tokens_cached", "work_seconds", "investigations"})
+USAGE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@#-]{0,199}")
+
+
+def _usage_errors(record: Any) -> List[str]:
+    """What is wrong with one usage record. Values are never repeated, because a wrong field may hold a prompt."""
+    if not isinstance(record, dict):
+        return ["is not an object"]
+    errors: List[str] = []
+    unknown = sorted(str(k)[:40] for k in record if k not in USAGE_FIELDS)
+    if unknown:
+        errors.append(f"has unknown fields: {', '.join(unknown[:5])}")
+    if not isinstance(record.get("id"), str) or not USAGE_ID_RE.fullmatch(record["id"]):
+        errors.append("needs an 'id' of 1 to 200 letters, digits and . _ : / @ # -")
+    if "at" in record and (not isinstance(record["at"], str) or _until(record["at"]) is None):
+        errors.append("'at' needs a date, a time and a time zone")
+    if "model" in record and not (isinstance(record["model"], str) and 1 <= len(record["model"]) <= 200):
+        errors.append("'model' must be a text of 1 to 200 characters")
+    for key in ("tokens_in", "tokens_out", "tokens_cached", "investigations"):
+        value = record.get(key, 0)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value != int(value) or value < 0:
+            errors.append(f"'{key}' must be a whole number, 0 or more")
+    seconds = record.get("work_seconds", 0)
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
+        errors.append("'work_seconds' must be a number, 0 or more")
+    if any(k in record for k in ("tokens_in", "tokens_out", "tokens_cached")) and "model" not in record:
+        errors.append("counts tokens without a 'model'")
+    if not any(k in record for k in ("tokens_in", "tokens_out", "work_seconds", "investigations")):
+        errors.append("holds no use: tokens, work_seconds or investigations")
+    if not errors and record.get("tokens_cached", 0) > record.get("tokens_in", 0):
+        errors.append("'tokens_cached' is a part of 'tokens_in', so it can't be larger")
+    return errors
+
+
+def verify_usage_report(report: Any) -> Dict[str, Any]:
+    """OSAP-016: a usage report is complete, holds no unknown field and never counts tokens without a model (v1.2, section 3)."""
+    errors: List[str] = []
+    records = report.get("records") if isinstance(report, dict) else None
+    if isinstance(report, dict) and set(report) - {"records"}:
+        errors.append("the report may only hold 'records'")
+    if not isinstance(records, list) or not 1 <= len(records) <= 500:
+        errors.append("'records' must be a list of 1 to 500 records")
+        records = []
+    seen: Dict[str, Any] = {}
+    for number, record in enumerate(records, 1):
+        wrong = _usage_errors(record)
+        if not wrong and seen.setdefault(record["id"], record) != record:
+            wrong = ["has the 'id' of another record with other numbers"]
+        errors += [f"record {number} {w}" for w in wrong]
+    more = f"; and {len(errors) - 5} more" if len(errors) > 5 else ""
+    return {
+        "osap_version": "1.2", "target_level": 1, "overall_status": "FAIL" if errors else "PASS", "passed_count": int(not errors), "failed_count": int(bool(errors)),
+        "checks": [{"id": "OSAP-016", "level": 1, "status": "FAIL" if errors else "PASS", "detail": "; ".join(errors[:5]) + more or f"Usage report is complete ({len(records)} record(s))."}],
+    }
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A credential goes to the address that was asked for, and nowhere else."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _open_signed_in(req: urllib.request.Request, timeout_s: float) -> Any:
+    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout_s)
+
+
+def verify_usage_counts_once(base_url: str, tenant_id: str, token: str, timeout_s: float = 10.0) -> Dict[str, Any]:
+    """OSAP-CP-006b: the same record arrives twice and counts once. This saves one record of a thousandth of a second for the agent."""
+    record = {"id": f"osap-verify-{os.urandom(8).hex()}", "work_seconds": 0.001}
+    url = f"{base_url.rstrip('/')}/osap/v1/{quote(tenant_id, safe='')}/usage"
+    answers: List[Any] = []
+    try:
+        for _ in range(2):
+            req = urllib.request.Request(url, data=json.dumps({"records": [record]}).encode("utf-8"), method="POST", headers={
+                "User-Agent": "Mozilla/5.0 (compatible; osap-verify/1.2)", "Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+            with _open_signed_in(req, timeout_s) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                answers.append((body.get("accepted"), body.get("already_known")) if isinstance(body, dict) else None)
+        ok = answers == [(1, 0), (0, 1)]
+        detail = "A usage record that arrived twice counted once." if ok else f"Expected 1 new record and then 1 known one, got (accepted, already_known) = {answers}."
+    except urllib.error.HTTPError as exc:
+        ok, detail = False, f"The agent's own usage report was refused (HTTP {exc.code})."
+    except Exception as exc:
+        ok, detail = False, f"Could not send a usage report: {type(exc).__name__}"
+    return {"id": "OSAP-CP-006b", "level": 2, "status": "PASS" if ok else "FAIL", "detail": detail}
+
+
 def verify_live_endpoint(base_url: str, target_level: int = 2, timeout_s: float = 10.0) -> Dict[str, Any]:
     """Fetch /.well-known/support-agent.json from a live HTTPS agent endpoint and run OSAP verification."""
     ok_ep, ep_msg = _check_https_non_ssrf(base_url)
@@ -293,8 +383,11 @@ def verify_trust_receipt(receipt: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float = 10.0) -> Dict[str, Any]:
-    """Verify a live OSAP v1.0 Control Plane (manifest + neutral /osap/v1/ adversarial auth probes)."""
+def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float = 10.0, tenant_id: str = "", token: str = "") -> Dict[str, Any]:
+    """Verify a live OSAP Control Plane (manifest + neutral /osap/v1/ adversarial auth probes).
+
+    With a tenant and the credential of one agent, it also checks that a usage record counts once.
+    """
     report = verify_live_endpoint(base_url, target_level=target_level, timeout_s=timeout_s)
     if report["overall_status"] != "PASS":
         return report
@@ -336,10 +429,12 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
             None,
             "Unauthenticated Trust Receipt fetch",
         ))
-    # Permits are optional in v1.1. A control plane without them answers 404, which is fine here and nowhere else.
+    # Permits (v1.1) and usage reports (v1.2) are optional. A control plane without them answers 404, which is fine here and nowhere else.
+    optional = {"OSAP-CP-004": "permits", "OSAP-CP-005": "permits", "OSAP-CP-006a": "usage reports"}
     probes += [
         ("OSAP-CP-004", 2, "GET", "/osap/v1/osap-probe/permits/osap-probe", None, "Unauthenticated permit status"),
         ("OSAP-CP-005", 2, "POST", "/osap/v1/osap-probe/permits/osap-probe/done", {"note": "probe"}, "Unauthenticated end of a permit"),
+        ("OSAP-CP-006a", 2, "POST", "/osap/v1/osap-probe/usage", {"records": [{"id": "osap-probe", "work_seconds": 1}]}, "Unauthenticated usage report"),
     ]
     for rule_id, lvl, method, path, body_obj, label in probes:
         probe_url = base_url.rstrip("/") + path
@@ -361,8 +456,8 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
                 f"{label} enforced fail-closed auth (HTTP {exc.code})."
                 if denied else f"Expected HTTP 401/403 on {path}, got HTTP {exc.code}."
             )
-            if exc.code == 404 and rule_id in ("OSAP-CP-004", "OSAP-CP-005"):
-                denied, detail = True, "This control plane offers no permits (HTTP 404). They are optional."
+            if exc.code == 404 and rule_id in optional:
+                denied, detail = True, f"This control plane offers no {optional[rule_id]} (HTTP 404). They are optional."
         except Exception as exc:
             denied = False
             detail = f"Control-plane probe error on {path}: {exc}"
@@ -373,6 +468,9 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
             "detail": detail,
         })
 
+    if tenant_id and token:
+        report["checks"].append(verify_usage_counts_once(base_url, tenant_id, token, timeout_s))
+
     failed = [c for c in report["checks"] if c["status"] == "FAIL"]
     report["overall_status"] = "PASS" if not failed else "FAIL"
     report["passed_count"] = len(report["checks"]) - len(failed)
@@ -381,7 +479,7 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="OSAP v1.0 / v1.1 Conformance Verifier")
+    p = argparse.ArgumentParser(description="OSAP v1.0 / v1.1 / v1.2 Conformance Verifier")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pm = sub.add_parser("manifest", help="Verify a local support-agent.json manifest file")
@@ -397,6 +495,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     pc = sub.add_parser("control-plane", help="Verify a live OSAP v1.0 Control Plane (manifest + neutral /osap/v1/ auth probes)")
     pc.add_argument("url", help="Base HTTPS URL of the OSAP Control Plane (e.g., https://casezero.io)")
     pc.add_argument("--level", type=int, choices=[1, 2, 3], default=3)
+    pc.add_argument("--tenant", default="", help="Your tenant. With the credential of one agent in OSAP_AGENT_TOKEN, this also checks that a usage record counts once (v1.2). It saves one tiny record for that agent.")
     pc.add_argument("--json-out", default="")
 
     pr = sub.add_parser("receipt", help="Verify an osap.receipt.v1 JSON file and its SHA-256 tamper digest")
@@ -407,7 +506,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     ps.add_argument("path", help="Path to JSON permit status file")
     ps.add_argument("--json-out", default="")
 
+    pu = sub.add_parser("usage", help="Verify a usage report of an agent (v1.2), saved as JSON")
+    pu.add_argument("path", help="Path to JSON usage report file")
+    pu.add_argument("--json-out", default="")
+
     args = p.parse_args(argv)
+    token = os.environ.get("OSAP_AGENT_TOKEN", "")
+    if args.cmd == "control-plane" and args.tenant and not token:
+        p.error("--tenant also needs the credential of one agent in the environment variable OSAP_AGENT_TOKEN.")
     if args.cmd == "manifest":
         data = json.loads(Path(args.path).read_text(encoding="utf-8"))
         report = verify_manifest(data, target_level=args.level)
@@ -416,8 +522,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         report = verify_trust_receipt(data)
     elif args.cmd == "permit":
         report = verify_permit_status(json.loads(Path(args.path).read_text(encoding="utf-8")))
+    elif args.cmd == "usage":
+        report = verify_usage_report(json.loads(Path(args.path).read_text(encoding="utf-8")))
     elif args.cmd == "control-plane":
-        report = verify_control_plane(args.url, target_level=args.level)
+        report = verify_control_plane(args.url, target_level=args.level, tenant_id=args.tenant, token=token if args.tenant else "")
     else:
         report = verify_live_endpoint(args.url, target_level=args.level)
 
