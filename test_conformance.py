@@ -259,5 +259,109 @@ class TestOsapConformance(unittest.TestCase):
         self.assertNotIn("/elsewhere", {path for path, _ in calls})    # the credential is not passed on
 
 
+    STATUS = {"profile": "osap.outcome.v1", "case_reference": "case_42", "business_operation_id": "op_01", "proposal_id": "prop_01", "actuation_id": "act_01", "attempt_ids": ["try_01"], "revision": 3,
+              "evidence_version": 1, "execution_outcome": "unknown", "hold_active": True, "risk_acceptance": "none", "capabilities": {"find": True, "refuses_repeat": False, "result": True, "state": False}, "poll_after_seconds": 60}
+
+    def test_an_open_outcome_keeps_its_hold_and_a_page_names_the_profile(self):
+        from osap_verify import OPERATION_NEEDS, verify_operation
+
+        op = self.STATUS
+        settled = {**op, "execution_outcome": "confirmed_applied", "hold_active": False}
+        closed = {**op, "execution_outcome": "probable_match", "hold_active": False, "disposition": "presumed_fulfilled"}
+        page = {"profile": "osap.outcome.v1", "operations": [op, {**op, "actuation_id": "act_02", "parent_actuation_id": "act_01"}]}
+        for good in (op, settled, closed, {**op, "attempt_ids": []}, {**op, "risk_acceptance": "accepted"}, {**settled, "risk_acceptance": "consumed"}, {**settled, "execution_outcome": "confirmed_not_applied"},
+                     {**op, "execution_outcome": "probable_match"}, {**op, "capabilities": {**op["capabilities"], "refuses_repeat": True, "remembers_for_seconds": 86400}},
+                     page, {**page, "operations": []}, {**page, "next_cursor": "opaque"}):
+            self.assertEqual(verify_operation(good)["overall_status"], "PASS", (good, verify_operation(good)))
+        for name in OPERATION_NEEDS:
+            self.assertEqual(verify_operation({**page, "operations": [{k: v for k, v in op.items() if k != name}]})["overall_status"], "FAIL", name)
+        for outcome in ("unknown", "provider_pending", "partially_applied", "conflicting_evidence", "probable_match"):
+            self.assertEqual(verify_operation({**op, "execution_outcome": outcome, "hold_active": False})["overall_status"], "FAIL", outcome)
+        for bad in ({**op, "execution_outcome": "failed"}, {**op, "execution_outcome": ["unknown"]}, {**op, "profile": "osap.outcome.v2"}, {**settled, "disposition": "presumed_fulfilled"}, {**closed, "hold_active": True},
+                    {**settled, "risk_acceptance": "accepted"}, {**op, "risk_acceptance": "approved"}, {**op, "revision": 0}, {**op, "revision": True}, {**op, "revision": "3"}, {**op, "evidence_version": -1},
+                    {**op, "hold_active": 1}, {**op, "hold_active": "true"}, {**op, "attempt_ids": ["a", "a"]}, {**op, "attempt_ids": "a"}, {**op, "attempt_ids": [{}]}, {**op, "actuation_id": "a\n"}, {**op, "actuation_id": None},
+                    {**op, "parent_actuation_id": "act_01"}, {**op, "may_retry": True}, {**op, "capabilities": {"find": True}}, {**op, "capabilities": {**op["capabilities"], "find": "yes"}},
+                    {**op, "capabilities": {**op["capabilities"], "remembers_for_seconds": 0}}, {**op, "poll_after_seconds": 0},
+                    {}, [], None, {"operations": []}, {"profile": "osap.outcome.v1"}, {**page, "operations": None}, {**page, "next_cursor": None}, {**page, "next_cursor": ""}, {**page, "total": 2},
+                    {**page, "operations": page["operations"][::-1]}, {**page, "operations": [op, op]}, {**page, "operations": [op, {**op, "actuation_id": "act_02", "case_reference": "case_43"}]},
+                    {**page, "operations": [{**op, "actuation_id": f"act_{i:03}"} for i in range(101)]}):
+            self.assertEqual(verify_operation(bad)["overall_status"], "FAIL", bad)
+
+        told = verify_operation({**op, "provider_key": "sk_live_value"})["checks"][0]
+        self.assertEqual((told["id"], told["status"]), ("OSAP-017", "FAIL"))
+        self.assertIn("provider_key", told["detail"])
+        self.assertNotIn("sk_live_value", told["detail"])
+
+    def test_control_plane_must_refuse_strangers_and_name_the_profile_on_an_empty_page(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from unittest import mock
+
+        import osap_verify
+
+        mode, calls = {"now": "good"}, []
+        pages = {"good": {"profile": "osap.outcome.v1", "operations": [self.STATUS]}, "empty": {"profile": "osap.outcome.v1", "operations": []}, "no marker": {"operations": []},
+                 "other case": {"profile": "osap.outcome.v1", "operations": [{**self.STATUS, "case_reference": "case_43"}]}, "list": []}
+
+        class ControlPlane(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def answer(self, code, body=None):
+                raw = json.dumps({} if body is None else body).encode()
+                self.send_response(code)
+                if code == 302:
+                    self.send_header("Location", "/elsewhere")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/.well-known/support-agent.json":
+                    return self.answer(200, json.loads((HERE / "sample-manifest.json").read_text(encoding="utf-8")))
+                return self.answer(401)
+
+            def do_POST(self):
+                body, key = json.loads(self.rfile.read(int(self.headers["Content-Length"]))), self.headers.get("Authorization")
+                calls.append((self.path, key, body))
+                if "/operations/" not in self.path:
+                    return self.answer(401)
+                if mode["now"] in ("none", "only GET"):
+                    return self.answer(404 if mode["now"] == "none" else 405)
+                if mode["now"] == "redirect" and key:
+                    return self.answer(302)
+                if key != "Bearer own-key" and mode["now"] != "open":
+                    return self.answer(401)
+                return self.answer(200, pages.get(mode["now"], pages["good"]))
+
+        server = HTTPServer(("127.0.0.1", 0), ControlPlane)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def run(now, **who):
+            mode["now"] = now
+            with mock.patch.object(osap_verify, "_check_https_non_ssrf", return_value=(True, "test")):
+                report = osap_verify.verify_control_plane(base, **who)
+            return {c["id"][-4:]: c["status"] for c in report["checks"] if c["id"].startswith(("OSAP-CP-007", "OSAP-CP-008"))}
+
+        strangers = {"007a": "PASS", "007b": "PASS", "007c": "PASS"}
+        own = {"tenant_id": "t 1", "token": "own-key", "case_reference": "case_42"}
+        self.assertEqual(run("good"), strangers)                       # without a case the page is not tried, so not in the report
+        self.assertEqual(run("none"), strangers)                       # optional
+        self.assertEqual(run("only GET"), strangers)
+        self.assertEqual(run("open"), dict.fromkeys(strangers, "FAIL"))
+        self.assertEqual({key for _, key, _ in calls}, {None})         # without a tenant no credential is ever sent
+        self.assertEqual(run("good", **{**own, "case_reference": ""}), strangers)
+        self.assertEqual(run("good", **own), {**strangers, "-008": "PASS"})
+        self.assertIn(("/osap/v1/t%201/operations/list", "Bearer own-key", {"case_reference": "case_42"}), calls)
+        self.assertEqual(run("empty", **own)["-008"], "PASS")
+        for now in ("no marker", "other case", "list", "none", "only GET", "redirect"):
+            self.assertEqual(run(now, **own)["-008"], "FAIL", now)
+        self.assertEqual(run("good", **{**own, "token": "wrong"})["-008"], "FAIL")
+        self.assertNotIn("/elsewhere", {path for path, _, _ in calls})  # the credential is not passed on
+
+
 if __name__ == "__main__":
     unittest.main()

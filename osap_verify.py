@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OSAP v1.0 / v1.1 / v1.2 Automated Conformance Verifier CLI (PASS/FAIL only — zero external dependencies).
+"""OSAP v1.0 / v1.1 / v1.2 / v1.3 Automated Conformance Verifier CLI (PASS/FAIL only — zero external dependencies).
 
 Usage:
   python conformance/osap_verify.py manifest examples/sample-manifest.json [--level 2]
@@ -259,6 +259,110 @@ def verify_usage_report(report: Any) -> Dict[str, Any]:
     }
 
 
+OUTCOME_PROFILE = "osap.outcome.v1"
+UNSETTLED = ("unknown", "provider_pending", "partially_applied", "conflicting_evidence")
+EXECUTION_OUTCOMES = (*UNSETTLED, "probable_match", "confirmed_applied", "confirmed_not_applied")
+RISK_ACCEPTANCE = ("none", "accepted", "consumed", "expired", "revoked")
+OUTCOME_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@#-]{0,127}")
+OPERATION_IDS = ("business_operation_id", "proposal_id", "actuation_id")
+OPERATION_NEEDS = ("profile", "case_reference", *OPERATION_IDS, "attempt_ids", "revision", "evidence_version", "execution_outcome", "hold_active", "risk_acceptance", "capabilities")
+OPERATION_MAY = ("parent_actuation_id", "disposition", "poll_after_seconds", "receipt_ref")
+OUTCOME_ABILITIES = ("find", "refuses_repeat", "result", "state")
+
+
+def _is_id(value: Any) -> bool:
+    return isinstance(value, str) and OUTCOME_ID_RE.fullmatch(value) is not None
+
+
+def _whole(value: Any, least: int) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value == int(value) and value >= least
+
+
+def _unknown_fields(value: Dict[str, Any], known: Tuple[str, ...]) -> List[str]:
+    """Names only. A field that does not belong here may hold a secret, a person's data or raw evidence."""
+    extra = sorted(str(k)[:40] for k in value if k not in known)
+    return [f"has unknown fields: {', '.join(extra[:5])}"] if extra else []
+
+
+def _operation_errors(op: Any) -> List[str]:
+    """What is wrong with the status of one actuation. Values are never repeated."""
+    if not isinstance(op, dict):
+        return ["is not an object"]
+    missing = [k for k in OPERATION_NEEDS if k not in op]
+    if missing:
+        return [f"misses {', '.join(missing)}"]
+    errors = _unknown_fields(op, OPERATION_NEEDS + OPERATION_MAY)
+    if op["profile"] != OUTCOME_PROFILE:
+        errors.append(f"'profile' must be {OUTCOME_PROFILE}")
+    if not isinstance(op["case_reference"], str) or not 1 <= len(op["case_reference"]) <= 128:
+        errors.append("'case_reference' must be a text of 1 to 128 characters")
+    for key in (*OPERATION_IDS, *(k for k in ("parent_actuation_id", "receipt_ref") if k in op)):
+        if not _is_id(op[key]):
+            errors.append(f"'{key}' must be an ID of 1 to 128 letters, digits and . _ : / @ # -")
+    if op.get("parent_actuation_id") == op["actuation_id"]:
+        errors.append("an actuation can't be its own parent")
+    attempts = op["attempt_ids"]
+    if not isinstance(attempts, list) or not all(_is_id(a) for a in attempts) or len(set(attempts)) != len(attempts):
+        errors.append("'attempt_ids' must be a list of different IDs")
+    for key, least in (("revision", 1), ("evidence_version", 0), ("poll_after_seconds", 1)):
+        if key in op and not _whole(op[key], least):
+            errors.append(f"'{key}' must be a whole number, {least} or more")
+    outcome, hold, risk = op["execution_outcome"], op["hold_active"], op["risk_acceptance"]
+    if outcome not in EXECUTION_OUTCOMES:
+        errors.append("has an unknown 'execution_outcome'")
+    if risk not in RISK_ACCEPTANCE:
+        errors.append("has an unknown 'risk_acceptance'")
+    if not isinstance(hold, bool):
+        errors.append("'hold_active' must be true or false")
+    if outcome in UNSETTLED and hold is not True:
+        errors.append(f"is {outcome} without a hold")
+    if "disposition" in op and (op["disposition"] != "presumed_fulfilled" or outcome != "probable_match" or hold is not False):
+        errors.append("'disposition' is only for a probable match that a person closed, and is then presumed_fulfilled without a hold")
+    if outcome == "probable_match" and hold is False and "disposition" not in op:
+        errors.append("is a probable match without a hold, and does not say that a person closed it")
+    if risk == "accepted" and outcome != "unknown":
+        errors.append("accepts a risk although the outcome is not unknown")
+    able = op["capabilities"]
+    if not isinstance(able, dict) or not all(isinstance(able.get(k), bool) for k in OUTCOME_ABILITIES):
+        errors.append(f"'capabilities' needs {', '.join(OUTCOME_ABILITIES)}, each true or false")
+    else:
+        errors += [f"'capabilities' {e}" for e in _unknown_fields(able, OUTCOME_ABILITIES + ("remembers_for_seconds",))]
+        if "remembers_for_seconds" in able and not _whole(able["remembers_for_seconds"], 1):
+            errors.append("'remembers_for_seconds' must be a whole number, 1 or more")
+    return errors
+
+
+def _page_errors(page: Dict[str, Any]) -> List[str]:
+    errors = [f"the page {e}" for e in _unknown_fields(page, ("profile", "operations", "next_cursor"))]
+    if page.get("profile") != OUTCOME_PROFILE:
+        errors.append(f"the page does not name the profile {OUTCOME_PROFILE}, so it can't say that nothing is open")
+    if "next_cursor" in page and not (isinstance(page["next_cursor"], str) and 1 <= len(page["next_cursor"]) <= 1024):
+        errors.append("'next_cursor' must be a text, or be left out on the last page")
+    operations = page.get("operations")
+    if not isinstance(operations, list) or len(operations) > 100:
+        return errors + ["'operations' must be a list of at most 100"]
+    wrong = [f"operation {n} {e}" for n, op in enumerate(operations, 1) for e in _operation_errors(op)]
+    if not wrong:
+        ids = [op["actuation_id"] for op in operations]
+        if any(a >= b for a, b in zip(ids, ids[1:])):
+            wrong.append("the operations are not in ascending order of 'actuation_id'")
+        if len({op["case_reference"] for op in operations}) > 1:
+            wrong.append("the page mixes several cases")
+    return errors + wrong
+
+
+def verify_operation(answer: Any) -> Dict[str, Any]:
+    """OSAP-017: a status of an operation, or a page of them, is complete and does not contradict itself (v1.3, sections 3 and 5)."""
+    page = isinstance(answer, dict) and ("operations" in answer or "actuation_id" not in answer)
+    errors = _page_errors(answer) if page else [f"the status {e}" for e in _operation_errors(answer)]
+    more = f"; and {len(errors) - 5} more" if len(errors) > 5 else ""
+    said = f"Page is complete ({len(answer['operations'])} operation(s))." if page and not errors else "Operation status is complete and consistent."
+    return {
+        "osap_version": "1.3", "target_level": 2, "overall_status": "FAIL" if errors else "PASS", "passed_count": int(not errors), "failed_count": int(bool(errors)),
+        "checks": [{"id": "OSAP-017", "level": 2, "status": "FAIL" if errors else "PASS", "detail": "; ".join(errors[:5]) + more or said}],
+    }
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A credential goes to the address that was asked for, and nowhere else."""
 
@@ -289,6 +393,25 @@ def verify_usage_counts_once(base_url: str, tenant_id: str, token: str, timeout_
     except Exception as exc:
         ok, detail = False, f"Could not send a usage report: {type(exc).__name__}"
     return {"id": "OSAP-CP-006b", "level": 2, "status": "PASS" if ok else "FAIL", "detail": detail}
+
+
+def verify_operations_page(base_url: str, tenant_id: str, case_reference: str, token: str, timeout_s: float = 10.0) -> Dict[str, Any]:
+    """OSAP-CP-008: an agent that may see the case gets a page that names the profile, also when it is empty. This only reads."""
+    req = urllib.request.Request(f"{base_url.rstrip('/')}/osap/v1/{quote(tenant_id, safe='')}/operations/list", data=json.dumps({"case_reference": case_reference}).encode("utf-8"), method="POST", headers={
+        "User-Agent": "Mozilla/5.0 (compatible; osap-verify/1.3)", "Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    try:
+        with _open_signed_in(req, timeout_s) as resp:
+            code, page = resp.status, json.loads(resp.read().decode("utf-8"))
+        errors = [] if code == 200 else [f"expected HTTP 200, got {code}"]
+        errors += _page_errors(page) if isinstance(page, dict) else ["the page is not an object"]
+        if not errors and any(op["case_reference"] != case_reference for op in page["operations"]):
+            errors.append("the page shows another case than the one asked for")
+        detail = "; ".join(errors[:5]) or f"The first page names the profile and is consistent ({len(page['operations'])} operation(s))."
+    except urllib.error.HTTPError as exc:
+        errors, detail = ["refused"], f"The agent's own request for the open operations was refused (HTTP {exc.code}). That does not mean that nothing is open."
+    except Exception as exc:
+        errors, detail = ["failed"], f"Could not read the open operations: {type(exc).__name__}"
+    return {"id": "OSAP-CP-008", "level": 2, "status": "FAIL" if errors else "PASS", "detail": detail}
 
 
 def verify_live_endpoint(base_url: str, target_level: int = 2, timeout_s: float = 10.0) -> Dict[str, Any]:
@@ -383,10 +506,11 @@ def verify_trust_receipt(receipt: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float = 10.0, tenant_id: str = "", token: str = "") -> Dict[str, Any]:
+def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float = 10.0, tenant_id: str = "", token: str = "", case_reference: str = "") -> Dict[str, Any]:
     """Verify a live OSAP Control Plane (manifest + neutral /osap/v1/ adversarial auth probes).
 
     With a tenant and the credential of one agent, it also checks that a usage record counts once.
+    With a case of this agent too, it reads the first page of its open operations.
     """
     report = verify_live_endpoint(base_url, target_level=target_level, timeout_s=timeout_s)
     if report["overall_status"] != "PASS":
@@ -429,12 +553,15 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
             None,
             "Unauthenticated Trust Receipt fetch",
         ))
-    # Permits (v1.1) and usage reports (v1.2) are optional. A control plane without them answers 404, which is fine here and nowhere else.
-    optional = {"OSAP-CP-004": "permits", "OSAP-CP-005": "permits", "OSAP-CP-006a": "usage reports"}
+    # Permits (v1.1), usage reports (v1.2) and outcomes (v1.3) are optional. A control plane without them answers 404, which is fine here and nowhere else.
+    optional = {"OSAP-CP-004": "permits", "OSAP-CP-005": "permits", "OSAP-CP-006a": "usage reports", **dict.fromkeys(("OSAP-CP-007a", "OSAP-CP-007b", "OSAP-CP-007c"), "operation outcomes")}
     probes += [
         ("OSAP-CP-004", 2, "GET", "/osap/v1/osap-probe/permits/osap-probe", None, "Unauthenticated permit status"),
         ("OSAP-CP-005", 2, "POST", "/osap/v1/osap-probe/permits/osap-probe/done", {"note": "probe"}, "Unauthenticated end of a permit"),
         ("OSAP-CP-006a", 2, "POST", "/osap/v1/osap-probe/usage", {"records": [{"id": "osap-probe", "work_seconds": 1}]}, "Unauthenticated usage report"),
+        ("OSAP-CP-007a", 2, "POST", "/osap/v1/osap-probe/operations/list", {"case_reference": "osap-probe"}, "Unauthenticated list of operations"),
+        ("OSAP-CP-007b", 2, "POST", "/osap/v1/osap-probe/operations/status", {"case_reference": "osap-probe", "actuation_id": "osap-probe"}, "Unauthenticated operation status"),
+        ("OSAP-CP-007c", 2, "POST", "/osap/v1/osap-probe/operations/evidence", {"case_reference": "osap-probe", "actuation_id": "osap-probe", "evidence_ref": "osap-probe", "submission_id": "osap-probe"}, "Unauthenticated evidence"),
     ]
     for rule_id, lvl, method, path, body_obj, label in probes:
         probe_url = base_url.rstrip("/") + path
@@ -456,8 +583,9 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
                 f"{label} enforced fail-closed auth (HTTP {exc.code})."
                 if denied else f"Expected HTTP 401/403 on {path}, got HTTP {exc.code}."
             )
-            if exc.code == 404 and rule_id in optional:
-                denied, detail = True, f"This control plane offers no {optional[rule_id]} (HTTP 404). They are optional."
+            # A site that has only a GET page there answers a POST with 405. It did not take the request either.
+            if rule_id in optional and (exc.code == 404 or exc.code == 405 and rule_id.startswith("OSAP-CP-007")):
+                denied, detail = True, f"This control plane offers no {optional[rule_id]} (HTTP {exc.code}). They are optional."
         except Exception as exc:
             denied = False
             detail = f"Control-plane probe error on {path}: {exc}"
@@ -470,6 +598,8 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
 
     if tenant_id and token:
         report["checks"].append(verify_usage_counts_once(base_url, tenant_id, token, timeout_s))
+        if case_reference:
+            report["checks"].append(verify_operations_page(base_url, tenant_id, case_reference, token, timeout_s))
 
     failed = [c for c in report["checks"] if c["status"] == "FAIL"]
     report["overall_status"] = "PASS" if not failed else "FAIL"
@@ -479,7 +609,7 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="OSAP v1.0 / v1.1 / v1.2 Conformance Verifier")
+    p = argparse.ArgumentParser(description="OSAP v1.0 / v1.1 / v1.2 / v1.3 Conformance Verifier")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pm = sub.add_parser("manifest", help="Verify a local support-agent.json manifest file")
@@ -496,6 +626,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     pc.add_argument("url", help="Base HTTPS URL of the OSAP Control Plane (e.g., https://casezero.io)")
     pc.add_argument("--level", type=int, choices=[1, 2, 3], default=3)
     pc.add_argument("--tenant", default="", help="Your tenant. With the credential of one agent in OSAP_AGENT_TOKEN, this also checks that a usage record counts once (v1.2). It saves one tiny record for that agent.")
+    pc.add_argument("--case", default="", help="A case that this agent may see. With --tenant, this also reads its open operations (v1.3).")
     pc.add_argument("--json-out", default="")
 
     pr = sub.add_parser("receipt", help="Verify an osap.receipt.v1 JSON file and its SHA-256 tamper digest")
@@ -510,10 +641,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     pu.add_argument("path", help="Path to JSON usage report file")
     pu.add_argument("--json-out", default="")
 
+    po = sub.add_parser("operation", help="Verify an answer of osap_get_operation_status or osap_list_open_operations (v1.3), saved as JSON")
+    po.add_argument("path", help="Path to JSON operation status or page file")
+    po.add_argument("--json-out", default="")
+
     args = p.parse_args(argv)
     token = os.environ.get("OSAP_AGENT_TOKEN", "")
     if args.cmd == "control-plane" and args.tenant and not token:
         p.error("--tenant also needs the credential of one agent in the environment variable OSAP_AGENT_TOKEN.")
+    if args.cmd == "control-plane" and args.case and not args.tenant:
+        p.error("--case also needs --tenant.")
     if args.cmd == "manifest":
         data = json.loads(Path(args.path).read_text(encoding="utf-8"))
         report = verify_manifest(data, target_level=args.level)
@@ -524,8 +661,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         report = verify_permit_status(json.loads(Path(args.path).read_text(encoding="utf-8")))
     elif args.cmd == "usage":
         report = verify_usage_report(json.loads(Path(args.path).read_text(encoding="utf-8")))
+    elif args.cmd == "operation":
+        report = verify_operation(json.loads(Path(args.path).read_text(encoding="utf-8")))
     elif args.cmd == "control-plane":
-        report = verify_control_plane(args.url, target_level=args.level, tenant_id=args.tenant, token=token if args.tenant else "")
+        report = verify_control_plane(args.url, target_level=args.level, tenant_id=args.tenant, token=token if args.tenant else "", case_reference=args.case)
     else:
         report = verify_live_endpoint(args.url, target_level=args.level)
 
