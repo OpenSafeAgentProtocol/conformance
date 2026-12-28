@@ -1,5 +1,5 @@
-name: "OSAP v1.0 Conformance Check"
-description: "Verify an agent manifest or live /.well-known/support-agent.json endpoint against OSAP v1.0 (Level 1, 2, or 3)."
+name: "OSAP Conformance Check"
+description: "Verify an agent manifest or live /.well-known/support-agent.json endpoint against OSAP (Level 1, 2, or 3)."
 inputs:
   manifest:
     description: "Path to a local support-agent.json manifest file."
