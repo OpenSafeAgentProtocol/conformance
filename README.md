@@ -1,4 +1,4 @@
-# Support Agent Protocol — Conformance Verifier (`osap-verify`)
+# Open Safe Agent Protocol — Conformance Verifier (`osap-verify`)
 
 Automated **PASS/FAIL** conformance CLI and reusable GitHub Action for **OSAP v1.0, v1.1, v1.2 and v1.3** (Levels 1, 2, and 3) with zero external runtime dependencies.
 
@@ -39,7 +39,7 @@ OSAP_AGENT_TOKEN=... python osap_verify.py control-plane https://control-plane.e
 
 ```yaml
 - name: Verify OSAP Level 2 Compliance
-  uses: supportagentprotocol/conformance@main
+  uses: OpenSafeAgentProtocol/conformance@main
   with:
     manifest: path/to/support-agent.json
     level: "2"
@@ -61,4 +61,4 @@ OSAP_AGENT_TOKEN=... python osap_verify.py control-plane https://control-plane.e
 * `OSAP-CP-007a..007c` (`control-plane` command, v1.3): strangers are refused on the three addresses for outcomes. The profile is optional, so `404` and `405` pass here.
 * `OSAP-CP-008` (`control-plane` command with `--tenant` and `--case`, v1.3): a signed-in agent gets a page that names the profile, also when nothing is open. Without a case this check does not run and is not in the report.
 
-**What these checks can't show.** From outside, nobody can see whether a control plane keeps a hold through a crash, or sends once when two agents ask at the same moment. Run the [behavior tests](https://github.com/supportagentprotocol/specification/blob/main/tests/outcome-v1.3.md) for that. Passing `OSAP-017` and `OSAP-CP-007a` to `OSAP-CP-008` alone is no proof of conformance with `osap.outcome.v1`.
+**What these checks can't show.** From outside, nobody can see whether a control plane keeps a hold through a crash, or sends once when two agents ask at the same moment. Run the [behavior tests](https://github.com/OpenSafeAgentProtocol/specification/blob/main/tests/outcome-v1.3.md) for that. Passing `OSAP-017` and `OSAP-CP-007a` to `OSAP-CP-008` alone is no proof of conformance with `osap.outcome.v1`.
