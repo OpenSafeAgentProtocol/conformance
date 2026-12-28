@@ -62,3 +62,7 @@ OSAP_AGENT_TOKEN=... python osap_verify.py control-plane https://control-plane.e
 * `OSAP-CP-008` (`control-plane` command with `--tenant` and `--case`, v1.3): a signed-in agent gets a page that names the profile, also when nothing is open. Without a case this check does not run and is not in the report.
 
 **What these checks can't show.** From outside, nobody can see whether a control plane keeps a hold through a crash, or sends once when two agents ask at the same moment. Run the [behavior tests](https://github.com/OpenSafeAgentProtocol/specification/blob/main/tests/outcome-v1.3.md) for that. Passing `OSAP-017` and `OSAP-CP-007a` to `OSAP-CP-008` alone is no proof of conformance with `osap.outcome.v1`.
+
+## License
+
+[MITNC-1.0](LICENSE): MIT-style rights for everyone except Anthropic, PBC and its affiliates, as the license defines them. It is source-available and not an OSI-approved open source license. Copies that were released under Apache 2.0 before, such as version 1.3.0 of the SDKs, stay under Apache 2.0.
